@@ -1,5 +1,6 @@
 package dev.mixinmcp.tools.source
 
+import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
@@ -8,6 +9,8 @@ import com.intellij.openapi.roots.DependencyScope
 import com.intellij.openapi.roots.JdkOrderEntry
 import com.intellij.openapi.roots.LibraryOrderEntry
 import com.intellij.openapi.roots.ModuleRootManager
+import com.intellij.openapi.roots.OrderEntry
+import com.intellij.openapi.roots.OrderEnumerator
 import com.intellij.openapi.roots.OrderRootType
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
@@ -87,60 +90,87 @@ internal data class DepSearchHit(
  * Kotlin script dependencies, other plugins' synthetic libraries).
  */
 @RequiresReadLock
-internal fun collectAllSourceRoots(project: Project): List<VirtualFile> {
-    return collectSourceRootsWithMetadata(project).map { it.root }
+internal fun collectAllSourceRoots(project: Project, module: Module? = null): List<VirtualFile> {
+    return collectSourceRootsWithMetadata(project, module).map { it.root }
 }
 
 /**
  * Collects source roots with type metadata for diagnostic output.
- * Returns (root, typeLabel) pairs.
+ * Returns (root, typeLabel) pairs. When [module] is non-null, restricts roots to that module's
+ * transitive order entries (library sources, JDK sources, and decompiled-cache roots matching
+ * its classes jars).
  */
 @RequiresReadLock
-internal fun collectSourceRootsWithMetadata(project: Project): List<SourceRootInfo> {
+internal fun collectSourceRootsWithMetadata(project: Project, module: Module? = null): List<SourceRootInfo> {
     val seen = mutableSetOf<VirtualFile>()
     val result = mutableListOf<SourceRootInfo>()
+    val moduleClassesJars: MutableSet<String>? = if (module != null) HashSet() else null
 
-    for (module in ModuleManager.getInstance(project).modules) {
-        for (entry in ModuleRootManager.getInstance(module).orderEntries) {
-            if (entry is LibraryOrderEntry) {
-                val lib = entry.library ?: continue
-                val libName: String = lib.name ?: "(unnamed)"
-                lib.getFiles(OrderRootType.SOURCES)?.forEach { root ->
-                    if (seen.add(root)) {
-                        // Cache dirs attached by SourceAutoAttacher keep their decompiled label so the
-                        // library/decompiled roots contract of mixin_search_in_deps holds.
-                        val label: String = if (DecompilationCacheService.isDecompiledCachePath(root.path)) {
-                            DECOMPILED_CACHE_LABEL
-                        } else {
-                            "$LIBRARY_SOURCES_LABEL_PREFIX: $libName"
-                        }
-                        result.add(SourceRootInfo(root, label))
-                    }
+    fun visitEntry(entry: OrderEntry) {
+        if (entry is LibraryOrderEntry) {
+            val lib = entry.library ?: return
+            val libName: String = lib.name ?: "(unnamed)"
+            if (moduleClassesJars != null) {
+                for (clsRoot in lib.getFiles(OrderRootType.CLASSES)) {
+                    moduleClassesJars.add(DecompilationCacheService.normalizeJarDiskPath(clsRoot.path))
                 }
-            } else if (entry is JdkOrderEntry) {
-                val jdk = entry.jdk ?: continue
-                for (root in jdk.rootProvider.getFiles(OrderRootType.SOURCES)) {
-                    if (seen.add(root)) {
-                        result.add(SourceRootInfo(root, "$LIBRARY_SOURCES_LABEL_PREFIX: ${jdk.name} $JDK_LABEL_SUFFIX"))
+            }
+            lib.getFiles(OrderRootType.SOURCES)?.forEach { root ->
+                if (seen.add(root)) {
+                    // Cache dirs attached by SourceAutoAttacher keep their decompiled label so the
+                    // library/decompiled roots contract of mixin_search_in_deps holds.
+                    val label: String = if (DecompilationCacheService.isDecompiledCachePath(root.path)) {
+                        DECOMPILED_CACHE_LABEL
+                    } else {
+                        "$LIBRARY_SOURCES_LABEL_PREFIX: $libName"
                     }
+                    result.add(SourceRootInfo(root, label))
+                }
+            }
+        } else if (entry is JdkOrderEntry) {
+            val jdk = entry.jdk ?: return
+            for (root in jdk.rootProvider.getFiles(OrderRootType.SOURCES)) {
+                if (seen.add(root)) {
+                    result.add(SourceRootInfo(root, "$LIBRARY_SOURCES_LABEL_PREFIX: ${jdk.name} $JDK_LABEL_SUFFIX"))
                 }
             }
         }
     }
 
-    for (provider in AdditionalLibraryRootsProvider.EP_NAME.extensionList) {
-        val labeled: LabeledSyntheticRootsProvider? = provider as? LabeledSyntheticRootsProvider
-        for (synthLib in provider.getAdditionalProjectLibraries(project)) {
-            for (root in synthLib.sourceRoots) {
-                if (!seen.add(root)) continue
-                val label: String = labeled?.labelFor(project, root)
-                    ?: "$LIBRARY_SOURCES_LABEL_PREFIX (foreign: ${provider.javaClass.simpleName}): ${sourceRootDisplayName(root)}"
-                result.add(SourceRootInfo(root, label))
+    if (module != null) {
+        OrderEnumerator.orderEntries(module).recursively().forEach { entry ->
+            visitEntry(entry)
+            true
+        }
+        val cacheService: DecompilationCacheService = DecompilationCacheService.getInstance(project)
+        val classesJars: Set<String> = moduleClassesJars!!
+        for (info in cacheService.getCachedRoots()) {
+            if (info.classpathKind == "buildscript") continue
+            if (classesJars.any { jarPath -> cacheService.isClassesJarOf(info, jarPath) } && seen.add(info.root)) {
+                result.add(SourceRootInfo(info.root, "$DECOMPILED_CACHE_LABEL: ${info.displayName}"))
             }
         }
-        labeled?.textSearchOnlyRoots(project)?.forEach { root ->
-            if (seen.add(root)) {
-                result.add(SourceRootInfo(root, labeled.labelFor(project, root)))
+    } else {
+        for (m in ModuleManager.getInstance(project).modules) {
+            for (entry in ModuleRootManager.getInstance(m).orderEntries) {
+                visitEntry(entry)
+            }
+        }
+
+        for (provider in AdditionalLibraryRootsProvider.EP_NAME.extensionList) {
+            val labeled: LabeledSyntheticRootsProvider? = provider as? LabeledSyntheticRootsProvider
+            for (synthLib in provider.getAdditionalProjectLibraries(project)) {
+                for (root in synthLib.sourceRoots) {
+                    if (!seen.add(root)) continue
+                    val label: String = labeled?.labelFor(project, root)
+                        ?: "$LIBRARY_SOURCES_LABEL_PREFIX (foreign: ${provider.javaClass.simpleName}): ${sourceRootDisplayName(root)}"
+                    result.add(SourceRootInfo(root, label))
+                }
+            }
+            labeled?.textSearchOnlyRoots(project)?.forEach { root ->
+                if (seen.add(root)) {
+                    result.add(SourceRootInfo(root, labeled.labelFor(project, root)))
+                }
             }
         }
     }
@@ -241,26 +271,30 @@ internal fun classifySourceFile(project: Project, vf: VirtualFile): String {
  * sections and hints must not claim them.
  */
 internal fun isLoomCacheArtifactPath(filePath: String, projectPath: String): Boolean {
-    val rel: String = filePath.removePrefix(projectPath).trimStart('/').lowercase()
-    return rel.startsWith(".gradle/loom-cache/")
+    val rel: String = filePath.replace('\\', '/').removePrefix(projectPath.replace('\\', '/')).trimStart('/').lowercase()
+    return rel.startsWith(".gradle/loom-cache/") || "/.gradle/loom-cache/" in rel
 }
 
+private val SUBPROJECT_BUILD_PREFIX = Regex("""^(?:versions/[^/]+/|[^/]+/)?(build/.*)$""")
+
 /**
- * True for MDG (ModDevGradle) / NeoGradle merged jars and similar under the project's build directory.
+ * True for MDG (ModDevGradle) / NeoGradle merged jars and similar under the project's build directory
+ * (including subprojects such as `neoforge/build/` or Stonecutter `versions/<ver>/build/`).
  * These are not hand-written project sources; [classifySourceFile] used to label them "Project source".
  *
  * Only applies to paths already known to be under the project directory.
  * ForgeGradle (older toolchain) puts its artifacts in `~/.gradle/caches/forge_gradle/` instead,
- * which are NOT under the project path — those are correctly handled as normal Gradle library
+ * which are NOT under the project path; those are correctly handled as normal Gradle library
  * entries and have proper Library SOURCES roots (making vanilla MC searchable).
  */
 internal fun isGradleToolchainMergedOrBinaryInBuild(filePath: String, projectPath: String): Boolean {
-    val rel: String = filePath.removePrefix(projectPath).trimStart('/').lowercase()
-    if (rel.startsWith("build/tmp/")) return false
-    return rel.startsWith("build/moddev/") ||
+    val rel: String = filePath.replace('\\', '/').removePrefix(projectPath.replace('\\', '/')).trimStart('/').lowercase()
+    val buildRel: String? = SUBPROJECT_BUILD_PREFIX.matchEntire(rel)?.groupValues?.get(1)
+    if (buildRel != null && buildRel.startsWith("build/tmp/")) return false
+    return (buildRel != null && buildRel.startsWith("build/moddev/")) ||
         rel.contains("-merged.jar") ||
-        (rel.startsWith("build/") && rel.contains("neoforge")) ||
-        (rel.startsWith("build/") && rel.contains("minecraft") && rel.endsWith(".jar"))
+        (buildRel != null && buildRel.contains("neoforge")) ||
+        (buildRel != null && buildRel.contains("minecraft") && buildRel.endsWith(".jar"))
 }
 
 /**
@@ -268,19 +302,29 @@ internal fun isGradleToolchainMergedOrBinaryInBuild(filePath: String, projectPat
  * They contain vanilla + loader game classes; MixinMCP also registers them as Library SOURCES when possible
  * so dependency grep can see `.java` entries (or Gradle universal *-sources.jar fallback).
  */
-internal fun detectMergedJars(project: Project): List<String> {
+internal fun detectMergedJars(project: Project, module: Module? = null): List<String> {
     val projectPath = project.basePath?.replace('\\', '/') ?: return emptyList()
     val results = mutableListOf<String>()
-    for (module in ModuleManager.getInstance(project).modules) {
-        for (entry in ModuleRootManager.getInstance(module).orderEntries) {
-            if (entry is LibraryOrderEntry) {
-                val lib = entry.library ?: continue
-                lib.getFiles(OrderRootType.CLASSES)?.forEach { root ->
-                    val path = root.path.replace('\\', '/')
-                    if (path.startsWith(projectPath) && isGradleToolchainMergedOrBinaryInBuild(path, projectPath)) {
-                        results.add(path)
-                    }
+    fun visitEntry(entry: OrderEntry) {
+        if (entry is LibraryOrderEntry) {
+            val lib = entry.library ?: return
+            lib.getFiles(OrderRootType.CLASSES)?.forEach { root ->
+                val path = root.path.replace('\\', '/')
+                if (path.startsWith(projectPath) && isGradleToolchainMergedOrBinaryInBuild(path, projectPath)) {
+                    results.add(path)
                 }
+            }
+        }
+    }
+    if (module != null) {
+        OrderEnumerator.orderEntries(module).recursively().forEach { entry ->
+            visitEntry(entry)
+            true
+        }
+    } else {
+        for (m in ModuleManager.getInstance(project).modules) {
+            for (entry in ModuleRootManager.getInstance(m).orderEntries) {
+                visitEntry(entry)
             }
         }
     }
@@ -356,16 +400,16 @@ internal fun sourceRootDisplayName(root: VirtualFile): String {
     return root.url.substringBefore("!/").trimEnd('/').substringAfterLast('/')
 }
 
-private fun hasLocalForgeLikeMergedArtifacts(project: Project): Boolean {
-    return detectMergedJars(project).any { path: String ->
+private fun hasLocalForgeLikeMergedArtifacts(project: Project, module: Module? = null): Boolean {
+    return detectMergedJars(project, module).any { path: String ->
         val low: String = path.lowercase()
         low.contains("forge") && !low.contains("neoforge") &&
             (low.contains("merged") || low.contains("moddev"))
     }
 }
 
-private fun hasLocalNeoForgeLikeMergedArtifacts(project: Project): Boolean {
-    return detectMergedJars(project).any { path: String ->
+private fun hasLocalNeoForgeLikeMergedArtifacts(project: Project, module: Module? = null): Boolean {
+    return detectMergedJars(project, module).any { path: String ->
         val low: String = path.lowercase()
         low.contains("neoforge") && (low.contains("merged") || low.contains("moddev"))
     }
@@ -456,8 +500,9 @@ internal fun buildNoMatchHintsForDepSearch(
     project: Project,
     normalizedPathPrefix: String?,
     rootsMode: String,
+    module: Module? = null,
 ): List<String> {
-    val allRoots: List<SourceRootInfo> = collectSourceRootsWithMetadata(project)
+    val allRoots: List<SourceRootInfo> = collectSourceRootsWithMetadata(project, module)
     val libRoots: List<SourceRootInfo> =
         allRoots.filter { isLibrarySourcesLabel(it.typeLabel) }
     val hasCacheRoots: Boolean = allRoots.any {
@@ -469,9 +514,9 @@ internal fun buildNoMatchHintsForDepSearch(
     val hasVanilla: Boolean = libRoots.any { info: SourceRootInfo ->
         libraryRootContainsAnySentinelJava(info.root, VANILLA_LIBRARY_SOURCE_SENTINELS)
     }
-    val merged: List<String> = detectMergedJars(project)
-    val hasForgeMerged: Boolean = hasLocalForgeLikeMergedArtifacts(project)
-    val hasNeoForgeMerged: Boolean = hasLocalNeoForgeLikeMergedArtifacts(project)
+    val merged: List<String> = detectMergedJars(project, module)
+    val hasForgeMerged: Boolean = hasLocalForgeLikeMergedArtifacts(project, module)
+    val hasNeoForgeMerged: Boolean = hasLocalNeoForgeLikeMergedArtifacts(project, module)
 
     val prefix: String = normalizedPathPrefix?.lowercase() ?: ""
     val targetsForgeGameEvents: Boolean =
@@ -708,21 +753,31 @@ internal data class UnsearchedJars(val outsideCompileClasspath: List<String>, va
 private val COMPILE_SCOPES: Set<DependencyScope> = setOf(DependencyScope.COMPILE, DependencyScope.PROVIDED)
 
 @RequiresReadLock
-internal fun unsearchableClasspathJars(project: Project): UnsearchedJars {
+internal fun unsearchableClasspathJars(project: Project, module: Module? = null): UnsearchedJars {
     val covered = HashSet<String>()
     val compileVisible = HashSet<String>()
     val names = LinkedHashMap<String, String>()
-    for (module in ModuleManager.getInstance(project).modules) {
-        for (entry in ModuleRootManager.getInstance(module).orderEntries) {
-            val libraryEntry = entry as? LibraryOrderEntry ?: continue
-            val lib = libraryEntry.library ?: continue
-            val hasSources: Boolean = lib.getFiles(OrderRootType.SOURCES).isNotEmpty()
-            for (root in lib.getFiles(OrderRootType.CLASSES)) {
-                val disk: String = DecompilationCacheService.normalizeJarDiskPath(root.path)
-                if (!disk.endsWith(".jar")) continue
-                names.putIfAbsent(disk, root.path.replace('\\', '/').substringBefore("!/").substringAfterLast('/'))
-                if (hasSources) covered.add(disk)
-                if (libraryEntry.scope in COMPILE_SCOPES) compileVisible.add(disk)
+    fun visitEntry(entry: OrderEntry) {
+        val libraryEntry = entry as? LibraryOrderEntry ?: return
+        val lib = libraryEntry.library ?: return
+        val hasSources: Boolean = lib.getFiles(OrderRootType.SOURCES).isNotEmpty()
+        for (root in lib.getFiles(OrderRootType.CLASSES)) {
+            val disk: String = DecompilationCacheService.normalizeJarDiskPath(root.path)
+            if (!disk.endsWith(".jar")) continue
+            names.putIfAbsent(disk, root.path.replace('\\', '/').substringBefore("!/").substringAfterLast('/'))
+            if (hasSources) covered.add(disk)
+            if (libraryEntry.scope in COMPILE_SCOPES) compileVisible.add(disk)
+        }
+    }
+    if (module != null) {
+        OrderEnumerator.orderEntries(module).recursively().forEach { entry ->
+            visitEntry(entry)
+            true
+        }
+    } else {
+        for (m in ModuleManager.getInstance(project).modules) {
+            for (entry in ModuleRootManager.getInstance(m).orderEntries) {
+                visitEntry(entry)
             }
         }
     }

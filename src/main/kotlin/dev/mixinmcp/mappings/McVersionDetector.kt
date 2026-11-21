@@ -16,10 +16,18 @@ object McVersionDetector {
         "mc.version",
     )
 
+    private val STONECUTTER_FILES = listOf("stonecutter.gradle.kts", "stonecutter.gradle")
+    private val STONECUTTER_ACTIVE_REGEX = Regex("""\bstonecutter(?:\s+active\s+|\.active\s*\(\s*)["']([^"']+)["']""")
+    private val LOADER_SUFFIX_REGEX = Regex("""(?i)-(?:fabric|neoforge|forge)$""")
+
     fun detect(project: Project): String? {
         val root = project.basePath?.let { Paths.get(it) } ?: return null
+        return detectIn(root)
+    }
+
+    internal fun detectIn(root: Path): String? {
         readFrom(root)?.let { return it }
-        return try {
+        val fromChild: String? = try {
             Files.list(root).use { stream ->
                 stream.filter { Files.isDirectory(it) }
                     .filter { !it.fileName.toString().startsWith(".") }
@@ -31,6 +39,8 @@ object McVersionDetector {
         } catch (_: Exception) {
             null
         }
+        if (fromChild != null) return fromChild
+        return readStonecutterActive(root)
     }
 
     private fun readFrom(dir: Path): String? {
@@ -41,6 +51,31 @@ object McVersionDetector {
         for (key in KEYS) {
             val v = props.getProperty(key)?.trim()
             if (!v.isNullOrEmpty()) return v
+        }
+        return null
+    }
+
+    private fun readStonecutterActive(root: Path): String? {
+        for (name in STONECUTTER_FILES) {
+            val file: Path = root.resolve(name)
+            if (!Files.isRegularFile(file)) continue
+            val content: String = try {
+                Files.readString(file)
+            } catch (_: Exception) {
+                continue
+            }
+            parseStonecutterActiveMcVersion(content)?.let { return it }
+        }
+        return null
+    }
+
+    internal fun parseStonecutterActiveMcVersion(content: String): String? {
+        for (rawLine in content.lineSequence()) {
+            val line: String = rawLine.trim()
+            if (line.startsWith("//") || line.startsWith("/*") || line.startsWith("*")) continue
+            val active: String = STONECUTTER_ACTIVE_REGEX.find(line)?.groupValues?.get(1)?.trim() ?: continue
+            val stripped: String = active.replace(LOADER_SUFFIX_REGEX, "").trim()
+            if (stripped.isNotEmpty()) return stripped
         }
         return null
     }

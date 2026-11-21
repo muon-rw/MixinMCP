@@ -323,6 +323,11 @@ class SymbolRefactorToolset : McpToolset {
                         "this tool only operates on project source.",
                 )
             }
+            if (targetVirtualFile != null) {
+                RefactorSupport.generatedSourceError(project, targetVirtualFile, displayName)?.let {
+                    return@smartReadAction PreparationResult.Failure(it)
+                }
+            }
             val targetFilePath: String = targetVirtualFile?.let {
                 RefactorSupport.projectRelative(project, it)
             } ?: "(no file)"
@@ -614,6 +619,9 @@ class SymbolRefactorToolset : McpToolset {
                 ?: return@smartReadAction PreparationResult.Failure("Class '$className' has no containing file.")
             val virtualFile: VirtualFile = psiFile.virtualFile
                 ?: return@smartReadAction PreparationResult.Failure("Class '$className' is not backed by a physical file.")
+            RefactorSupport.generatedSourceError(project, virtualFile, "Class '$className'")?.let {
+                return@smartReadAction PreparationResult.Failure(it)
+            }
 
             val sourceRoot: VirtualFile = ProjectRootManager.getInstance(project)
                 .fileIndex.getSourceRootForFile(virtualFile)
@@ -975,6 +983,11 @@ class SymbolRefactorToolset : McpToolset {
                     "$displayName is a library $kind inside ${containingJarName(virtualFile)}; " +
                         "this tool only operates on project source.",
                 )
+            }
+            if (virtualFile != null) {
+                RefactorSupport.generatedSourceError(project, virtualFile, displayName)?.let {
+                    return@smartReadAction PreparationResult.Failure(it)
+                }
             }
             if (target is PsiCompiledElement) {
                 return@smartReadAction PreparationResult.Failure(

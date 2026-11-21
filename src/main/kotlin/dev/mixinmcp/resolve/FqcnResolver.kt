@@ -1,9 +1,11 @@
 package dev.mixinmcp.resolve
 
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.GeneratedSourcesFilter
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.PsiClass
 import com.intellij.psi.search.GlobalSearchScope
@@ -88,8 +90,8 @@ object FqcnResolver {
      * Resolves a fully-qualified class name to a PsiClass.
      * Defaults to GlobalSearchScope.everythingScope() to search project, dependency,
      * and buildscript classes; pass a narrower scope (e.g. from ModuleScopes) to pin resolution.
-     * When variants exist in both project source and libraries (e.g. a stale copy
-     * in a build-output jar), the project-source variant wins.
+     * Prefers hand-written project source over generated content roots (such as inactive
+     * Stonecutter version copies) and over library/build-output jars.
      */
     @RequiresReadLock
     fun resolve(
@@ -100,10 +102,48 @@ object FqcnResolver {
         val candidates: Array<PsiClass> = JavaPsiFacade.getInstance(project).findClasses(fqcn, scope)
         if (candidates.size <= 1) return candidates.firstOrNull()
         val index: ProjectFileIndex = ProjectFileIndex.getInstance(project)
-        return candidates.firstOrNull { c ->
-            c.containingFile?.virtualFile?.let { index.isInContent(it) } == true
-        } ?: candidates[0]
+        return selectPreferredCandidate(
+            candidates.asList(),
+            isInContent = { c -> c.containingFile?.virtualFile?.let { index.isInContent(it) } == true },
+            isGenerated = { c -> c.containingFile?.virtualFile?.let { isGeneratedSource(project, it) } == true },
+        )
     }
+
+    internal fun <T> selectPreferredCandidate(
+        candidates: List<T>,
+        isInContent: (T) -> Boolean,
+        isGenerated: (T) -> Boolean,
+    ): T? {
+        if (candidates.isEmpty()) return null
+        return candidates.firstOrNull { isInContent(it) && !isGenerated(it) }
+            ?: candidates.firstOrNull { isInContent(it) }
+            ?: candidates.first()
+    }
+
+    @RequiresReadLock
+    fun isGeneratedSource(project: Project, vf: VirtualFile): Boolean =
+        isGeneratedSourcePath(vf.path) || GeneratedSourcesFilter.isGeneratedSourceByAnyFilter(vf, project)
+
+    internal fun isGeneratedSourcePath(path: String): Boolean {
+        val norm: String = path.replace('\\', '/').lowercase()
+        return "/build/generated/stonecutter/" in norm || norm.startsWith("build/generated/stonecutter/")
+    }
+
+    @RequiresReadLock
+    fun notFoundInScopeMessage(project: Project, className: String, pinnedModule: String?): String =
+        if (pinnedModule != null && resolveNested(project, className) != null) {
+            "Class $className exists on the classpath but not in the compile scope of module '$pinnedModule' " +
+                "(declared runtimeOnly or test-only there, or only on another module), so that module cannot " +
+                "compile against it; drop module= to search the whole project, or pin a different module."
+        } else if (pinnedModule != null) {
+            notFoundMessage(
+                project,
+                className,
+                "Class not found in module '$pinnedModule' or anywhere else on the classpath: $className",
+            )
+        } else {
+            notFoundMessage(project, className)
+        }
 
     /**
      * Resolves with inner class support.

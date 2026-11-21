@@ -1,5 +1,6 @@
 package dev.mixinmcp.tools.semantic
 
+import com.intellij.openapi.module.Module
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectRootManager
@@ -210,6 +211,7 @@ internal fun findTargetingMixinsByRegex(
     className: String,
     methodName: String?,
     maxResults: Int,
+    module: Module? = null,
 ): List<Pair<String, String>> {
     val escapedClass: String = Pattern.quote(className)
     val pattern: Pattern = try {
@@ -223,7 +225,7 @@ internal fun findTargetingMixinsByRegex(
     }
     val results: MutableList<Pair<String, String>> = mutableListOf()
     val classPattern: Pattern = Pattern.compile("(?:class|interface)\\s+(\\S+)\\s+")
-    for (root in collectAllSourceRoots(project)) {
+    for (root in collectAllSourceRoots(project, module)) {
         if (results.size >= maxResults) break
         collectMixinRegexMatches(project, root, root, pattern, classPattern, results, maxResults)
     }

@@ -4,6 +4,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiType
+import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.util.TypeConversionUtil
 import com.intellij.util.concurrency.annotations.RequiresReadLock
 
@@ -31,8 +32,9 @@ object MethodResolver {
         className: String,
         methodName: String,
         descriptor: String,
+        scope: GlobalSearchScope = GlobalSearchScope.everythingScope(project),
     ): PsiMethod? {
-        val psiClass: PsiClass = FqcnResolver.resolveNested(project, className)
+        val psiClass: PsiClass = FqcnResolver.resolveNested(project, className, scope)
             ?: return null
 
         val methods: List<PsiMethod> = findMethodsByName(psiClass, methodName)
@@ -46,7 +48,7 @@ object MethodResolver {
         val psiMatched: List<PsiMethod> = methods.filter { matchesDescriptorTypes(it, canonicalTypes, parameterTypes) }
         if (psiMatched.isNotEmpty()) return psiMatched.first()
 
-        val classBytes: ByteArray = ClassFileLocator.locate(project, className)
+        val classBytes: ByteArray = ClassFileLocator.locate(project, className, scope)
             ?: return null
         val analysis: BytecodeAnalyzer.ClassAnalysis = BytecodeAnalyzer.analyze(classBytes, false)
         val bytecodeMatch: BytecodeAnalyzer.MethodInfo? = analysis.methods.find { m ->
@@ -73,9 +75,11 @@ object MethodResolver {
         methodName: String,
         parameterTypes: List<String>? = null,
         methodDescriptor: String? = null,
+        scope: GlobalSearchScope = GlobalSearchScope.everythingScope(project),
+        pinnedModule: String? = null,
     ): Resolution {
-        val psiClass: PsiClass = FqcnResolver.resolveNested(project, className)
-            ?: return Resolution.Error(FqcnResolver.notFoundMessage(project, className))
+        val psiClass: PsiClass = FqcnResolver.resolveNested(project, className, scope)
+            ?: return Resolution.Error(FqcnResolver.notFoundInScopeMessage(project, className, pinnedModule))
 
         val methods: List<PsiMethod> = findMethodsByName(psiClass, methodName)
 
@@ -123,7 +127,7 @@ object MethodResolver {
             }
 
             val byDescriptor: PsiMethod? = if (!methodDescriptor.isNullOrBlank()) {
-                resolveByDescriptor(project, className, methodName, methodDescriptor)
+                resolveByDescriptor(project, className, methodName, methodDescriptor, scope)
             } else null
             if (byDescriptor != null) {
                 return Resolution.Found(byDescriptor)

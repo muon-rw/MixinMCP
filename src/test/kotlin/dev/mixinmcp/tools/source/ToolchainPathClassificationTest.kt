@@ -35,6 +35,22 @@ class ToolchainPathClassificationTest {
     }
 
     @Test
+    fun stonecutterVersionBuildAndLoomCachePathsAreClassified() {
+        val versionMdg = "/p/versions/1.21.1-neoforge/build/moddev/artifacts/neoforge-21.1.1-merged.jar"
+        val versionNeo = "/p/versions/26.3-neoforge/build/neoForge/classes.jar"
+        val versionMc = "/p/versions/1.21.11-neoforge/build/minecraft-1.21.11.jar"
+        val versionTmp = "/p/versions/1.21.1-neoforge/build/tmp/.cache/expanded/zip_abc/neoforge-helper.jar"
+        val versionLoom = "/p/versions/1.21.1-fabric/.gradle/loom-cache/remapped_mods/mod-1.0.jar"
+
+        assertTrue(isGradleToolchainMergedOrBinaryInBuild(versionMdg, projectPath))
+        assertTrue(isGradleToolchainMergedOrBinaryInBuild(versionNeo, projectPath))
+        assertTrue(isGradleToolchainMergedOrBinaryInBuild(versionMc, projectPath))
+        assertFalse(isGradleToolchainMergedOrBinaryInBuild(versionTmp, projectPath))
+        assertTrue(isLoomCacheArtifactPath(versionLoom, projectPath))
+        assertFalse(isGradleToolchainMergedOrBinaryInBuild(versionLoom, projectPath))
+    }
+
+    @Test
     fun audioAndSerializedResourceExtensionsAreBinary() {
         assertTrue(isBinaryEntryName("WintersBreath.mp3"))
         assertTrue(isBinaryEntryName("ambient.flac"))

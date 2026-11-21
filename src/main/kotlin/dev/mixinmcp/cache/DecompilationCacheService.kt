@@ -228,23 +228,10 @@ class DecompilationCacheService(private val project: Project) {
         }
     }
 
-    /** `.gradle/mixinmcp` of the root project and of each first-level subdirectory that has one. */
+    /** `.gradle/mixinmcp` of the root project and of depth-1 and depth-2 subproject directories (such as Stonecutter `versions/<ver>/`). */
     private fun forEachManifestDir(consume: (Path) -> Unit) {
         val projectDir = project.basePath?.let { Paths.get(it) } ?: return
-
-        fun tryDir(dir: Path) {
-            val manifestDir = dir.resolve(".gradle").resolve("mixinmcp")
-            if (Files.isDirectory(manifestDir)) consume(manifestDir)
-        }
-
-        tryDir(projectDir)
-        try {
-            Files.list(projectDir).use { stream ->
-                stream.filter { Files.isDirectory(it) }
-                    .filter { !it.fileName.toString().startsWith(".") }
-                    .forEach { tryDir(it) }
-            }
-        } catch (_: Exception) {}
+        for (dir in discoverManifestDirs(projectDir)) consume(dir)
     }
 
     data class CachedLibraryInfo(
@@ -315,6 +302,39 @@ class DecompilationCacheService(private val project: Project) {
 
         fun getInstance(project: Project): DecompilationCacheService =
             project.service()
+
+        private val SKIP_SUBPROJECT_DIRS: Set<String> = setOf("build", "src", "out", "node_modules")
+
+        internal fun discoverManifestDirs(projectDir: Path): List<Path> {
+            val found = LinkedHashSet<Path>()
+
+            fun tryDir(dir: Path) {
+                val manifestDir = dir.resolve(".gradle").resolve("mixinmcp")
+                if (Files.isDirectory(manifestDir)) found.add(manifestDir)
+            }
+
+            fun scannableChildDirs(parent: Path): List<Path> = try {
+                Files.list(parent).use { stream ->
+                    stream.filter { Files.isDirectory(it) }
+                        .filter {
+                            val name = it.fileName.toString()
+                            !name.startsWith(".") && name !in SKIP_SUBPROJECT_DIRS
+                        }
+                        .toList()
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+
+            tryDir(projectDir)
+            for (child in scannableChildDirs(projectDir)) {
+                tryDir(child)
+                for (grandchild in scannableChildDirs(child)) {
+                    tryDir(grandchild)
+                }
+            }
+            return found.toList()
+        }
     }
 }
 

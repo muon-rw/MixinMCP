@@ -345,7 +345,7 @@ class SourceNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Use when you don't know the full class name — search by short name substring across project and dependencies. Pass a simple name like 'LivingEntity' or 'getHealth', NOT a fully-qualified name (FQCNs are auto-simplified). kind: class (default), method, field, all. scope: all (default), project, libraries. Results are ranked: exact simple-name matches first, then prefix matches, then substring matches. Returns FQCN for classes, class#method(params) for methods, class.field: type for fields. maxResults defaults to 50. If the IDE is indexing, the call waits for indexing to finish rather than failing.")
+    @McpDescription("Use when you don't know the full class name; search by short name substring across project and dependencies. Pass a simple name like 'LivingEntity' or 'getHealth', NOT a fully-qualified name (FQCNs are auto-simplified). kind: class (default), method, field, all. scope: all (default), project, libraries. module: optional; pins resolution to one module's classpath (exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main); unknown names list available modules. Results are ranked: exact simple-name matches first, then prefix matches, then substring matches. Returns FQCN for classes, class#method(params) for methods, class.field: type for fields. maxResults defaults to 50. If the IDE is indexing, the call waits for indexing to finish rather than failing.")
     @Suppress("unused")
     suspend fun mixin_search_symbols(
         query: String,
@@ -353,6 +353,7 @@ class SourceNavigationToolset : McpToolset {
         scope: String = "all",
         caseSensitive: Boolean = false,
         maxResults: Int = 50,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
 
@@ -369,15 +370,31 @@ class SourceNavigationToolset : McpToolset {
             )
         }
 
-        val searchScope: GlobalSearchScope = when (scopeMode) {
-            "project" -> ProjectScope.getContentScope(project)
-            "libraries" -> ProjectScope.getLibrariesScope(project)
-            else -> GlobalSearchScope.allScope(project)
-        }
-
         val effectiveQuery: String = extractSimpleName(query)
 
-        val result: String = smartReadAction(project) {
+        return smartReadAction(project) {
+            val pinned: ModuleScopeResult.Found? = if (module.isNullOrBlank()) {
+                null
+            } else {
+                when (val r = ModuleScopes.resolve(project, module)) {
+                    is ModuleScopeResult.Found -> r
+                    is ModuleScopeResult.Error -> return@smartReadAction McpToolCallResult.error(r.message)
+                }
+            }
+            val searchScope: GlobalSearchScope = if (pinned != null) {
+                when (scopeMode) {
+                    "project" -> pinned.scope.intersectWith(ProjectScope.getContentScope(project))
+                    "libraries" -> pinned.scope.intersectWith(ProjectScope.getLibrariesScope(project))
+                    else -> pinned.scope
+                }
+            } else {
+                when (scopeMode) {
+                    "project" -> ProjectScope.getContentScope(project)
+                    "libraries" -> ProjectScope.getLibrariesScope(project)
+                    else -> GlobalSearchScope.allScope(project)
+                }
+            }
+
             val cache: PsiShortNamesCache = PsiShortNamesCache.getInstance(project)
             val q: String = if (caseSensitive) effectiveQuery else effectiveQuery.lowercase()
             fun rankOf(name: String): Int {
@@ -399,9 +416,13 @@ class SourceNavigationToolset : McpToolset {
                 return ranked.sortedBy { it.second }.map { it.first }
             }
 
-            buildString {
+            val text: String = buildString {
+                if (pinned != null) {
+                    appendLine("(module: ${pinned.module.name})")
+                    appendLine()
+                }
                 if (effectiveQuery != query) {
-                    appendLine("(query '$query' looks like an FQCN — searching short names for '$effectiveQuery')")
+                    appendLine("(query '$query' looks like an FQCN; searching short names for '$effectiveQuery')")
                     appendLine()
                 }
 
@@ -417,8 +438,10 @@ class SourceNavigationToolset : McpToolset {
                 }
 
                 fun emptySectionNote(noNames: Boolean, inScopeCandidates: Int): String = when {
-                    noNames || inScopeCandidates == 0 && scopeMode == "all" ->
+                    noNames || (inScopeCandidates == 0 && scopeMode == "all" && pinned == null) ->
                         "  (no symbols matching '$effectiveQuery')"
+                    inScopeCandidates == 0 && pinned != null ->
+                        "  (names matching '$effectiveQuery' exist, but none in module '${pinned.module.name}' with scope=$scopeMode; drop module= or retry with scope=all)"
                     inScopeCandidates == 0 ->
                         "  (names matching '$effectiveQuery' exist, but none in scope=$scopeMode; retry with scope=all)"
                     else ->
@@ -501,9 +524,8 @@ class SourceNavigationToolset : McpToolset {
                     appendLine(VARIANT_GROUPING_FOOTER)
                 }
             }
+            McpToolCallResult.text(text)
         }
-
-        return McpToolCallResult.text(result)
     }
 
     private fun isShadedImpldep(fqcn: String?): Boolean {
@@ -824,7 +846,7 @@ class SourceNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Searches dependency/library sources with a Java regex pattern, both published -sources.jar and auto-decompiled. Use this tool to grep across your entire classpath, including JDK src.zip (project SDK) and synthetic library sources contributed by other plugins. Results are grouped by file: each group shows the file path, a url: line (pass to mixin_get_dep_source), and matching lines with ||markers||. regexPattern: Java regex; prefer simple single-term patterns; make separate calls for multiple patterns. Escape regex metacharacters if you want literal matching (e.g. use 'addEffect\\(' not 'addEffect('). fileMask: filters which files to search. Without wildcards (* ?) it matches as a case-insensitive substring anywhere in the path (e.g. 'LivingEntity' matches net/minecraft/…/LivingEntity.java). With wildcards, treated as a case-insensitive glob (e.g. '*minecraft*'); every other character is literal. pathPrefix: optional; only search files whose logical path inside the root starts with this, case-insensitive (forward slashes, e.g. net/minecraft/ or net/minecraftforge/fml/ or java/util/); it is not a URL or disk path. Decompiled-cache roots also hold the jar's resources (META-INF/mods.toml, fabric.mod.json, assets/…/lang, data/…/recipes, *.mixins.json), so pathPrefix='assets/' or fileMask='mods.toml' searches them; binary entries (.class, images, sounds) are skipped. On MDG, MixinMCP auto-attaches merged game jars as Library SOURCES after sync; try this tool first for vanilla/Forge/NeoForge; on Loom toolchains vanilla comes from the genSources jar or the decompiled cache; empty results append hints (check mixin_list_source_roots auto-attach section). roots=all (default) scans, in order, Minecraft/game roots, other library -sources.jar roots, the MixinMCP decompiled cache, JDK src.zip, then the buildscript classpath; later tiers skip paths already matched (no duplicate hits). roots=library: game and library -sources.jar roots, then JDK src.zip last. roots=game: only Minecraft / loader game source roots. roots=decompiled: only the MixinMCP decompiled cache. roots=jdk: only the project SDK's src.zip. roots=buildscript: only Gradle buildscript classpath sources (Loom, ModDevGradle, mod-publish-plugin and other build plugins). timeout: 15s default; set 20000–30000 for broad unfiltered searches; on timeout the output names the root the scan stopped in. maxResults: 100 default. contextLines: include N lines of context around each match (default 0). Use small values (3–10) to capture short method bodies inline so you don't need a follow-up mixin_get_dep_source call; max 200. Match lines are prefixed with `>`, context lines with two spaces; overlapping windows are merged per file. If the IDE is indexing, the call waits for indexing to finish rather than failing.")
+    @McpDescription("Searches dependency/library sources with a Java regex pattern, both published -sources.jar and auto-decompiled. Use this tool to grep across your entire classpath, including JDK src.zip (project SDK) and synthetic library sources contributed by other plugins. Results are grouped by file: each group shows the file path, a url: line (pass to mixin_get_dep_source), and matching lines with ||markers||. regexPattern: Java regex; prefer simple single-term patterns; make separate calls for multiple patterns. Escape regex metacharacters if you want literal matching (e.g. use 'addEffect\\(' not 'addEffect('). fileMask: filters which files to search. Without wildcards (* ?) it matches as a case-insensitive substring anywhere in the path (e.g. 'LivingEntity' matches net/minecraft/…/LivingEntity.java). With wildcards, treated as a case-insensitive glob (e.g. '*minecraft*'); every other character is literal. pathPrefix: optional; only search files whose logical path inside the root starts with this, case-insensitive (forward slashes, e.g. net/minecraft/ or net/minecraftforge/fml/ or java/util/); it is not a URL or disk path. Decompiled-cache roots also hold the jar's resources (META-INF/mods.toml, fabric.mod.json, assets/…/lang, data/…/recipes, *.mixins.json), so pathPrefix='assets/' or fileMask='mods.toml' searches them; binary entries (.class, images, sounds) are skipped. On MDG, MixinMCP auto-attaches merged game jars as Library SOURCES after sync; try this tool first for vanilla/Forge/NeoForge; on Loom toolchains vanilla comes from the genSources jar or the decompiled cache; empty results append hints (check mixin_list_source_roots auto-attach section). roots=all (default) scans, in order, Minecraft/game roots, other library -sources.jar roots, the MixinMCP decompiled cache, JDK src.zip, then the buildscript classpath; later tiers skip paths already matched (no duplicate hits). roots=library: game and library -sources.jar roots, then JDK src.zip last. roots=game: only Minecraft / loader game source roots. roots=decompiled: only the MixinMCP decompiled cache. roots=jdk: only the project SDK's src.zip. roots=buildscript: only Gradle buildscript classpath sources (Loom, ModDevGradle, mod-publish-plugin and other build plugins). module: optional; restricts scanned roots to one module's dependency classpath (library sources, JDK, and matching decompiled-cache roots; exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main); avoids mixing multiple MC versions in Stonecutter or multiloader projects. timeout: 15s default; set 20000–30000 for broad unfiltered searches; on timeout the output names the root the scan stopped in. maxResults: 100 default. contextLines: include N lines of context around each match (default 0). Use small values (3–10) to capture short method bodies inline so you don't need a follow-up mixin_get_dep_source call; max 200. Match lines are prefixed with `>`, context lines with two spaces; overlapping windows are merged per file. If the IDE is indexing, the call waits for indexing to finish rather than failing.")
     @Suppress("unused")
     suspend fun mixin_search_in_deps(
         regexPattern: String,
@@ -835,6 +857,7 @@ class SourceNavigationToolset : McpToolset {
         pathPrefix: String? = null,
         roots: String = "all",
         contextLines: Int = 0,
+        module: String? = null,
     ): McpToolCallResult {
         if (contextLines < 0 || contextLines > 200) {
             return McpToolCallResult.error("contextLines must be between 0 and 200 (got $contextLines)")
@@ -872,6 +895,16 @@ class SourceNavigationToolset : McpToolset {
             )
         }
 
+        val moduleResult: ModuleScopeResult? = if (module.isNullOrBlank()) {
+            null
+        } else {
+            smartReadAction(project) { ModuleScopes.resolve(project, module) }
+        }
+        if (moduleResult is ModuleScopeResult.Error) {
+            return McpToolCallResult.error(moduleResult.message)
+        }
+        val pinned: ModuleScopeResult.Found? = moduleResult as? ModuleScopeResult.Found
+
         val normalizedPathPrefix: String? = pathPrefix?.trim()?.replace('\\', '/')
             ?.removePrefix("/")
             ?.takeIf { it.isNotEmpty() }
@@ -897,19 +930,27 @@ class SourceNavigationToolset : McpToolset {
             maxResults = maxResults,
             timeout = timeout,
             captureContextContent = contextLines > 0,
+            module = pinned?.module,
         )
 
         val (unsearchedJars: UnsearchedJars, noMatchHints: List<String>) = smartReadAction(project) {
             val unsearched: UnsearchedJars =
-                if (rootsMode in setOf("all", "library", "decompiled")) unsearchableClasspathJars(project) else UnsearchedJars.NONE
+                if (rootsMode in setOf("all", "library", "decompiled")) {
+                    unsearchableClasspathJars(project, pinned?.module)
+                } else {
+                    UnsearchedJars.NONE
+                }
             val hints: List<String> =
                 if (execution.hits.isEmpty() && !execution.timedOut) {
                     val base: List<String> = buildNoMatchHintsForDepSearch(
                         project,
                         normalizedPathPrefix,
                         rootsMode,
+                        pinned?.module,
                     )
                     val zeroTierNotice: String? = when {
+                        rootsMode == "buildscript" && pinned != null ->
+                            "Buildscript classpath roots are project-wide and excluded when module= is set; drop module= to search roots=buildscript."
                         rootsMode == "buildscript" && execution.tiers.buildscript.isEmpty() -> {
                             val cause: String =
                                 if (!MixinMcpSettings.getInstance(project).indexBuildscriptClasspath) {
@@ -953,6 +994,9 @@ class SourceNavigationToolset : McpToolset {
         }
         val result: String = buildString {
             appendLine("=== Regex search in dependencies: $regexPattern ===")
+            if (pinned != null) {
+                appendLine("(module: ${pinned.module.name})")
+            }
             if (normalizedPathPrefix != null) {
                 appendLine("(pathPrefix: $normalizedPathPrefix)")
             }

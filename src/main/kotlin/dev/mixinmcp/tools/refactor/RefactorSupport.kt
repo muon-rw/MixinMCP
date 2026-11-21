@@ -114,6 +114,9 @@ internal object RefactorSupport {
                 ),
             )
         }
+        generatedSourceError(project, virtualFile, filePath)?.let {
+            return Result.failure(IllegalArgumentException(it))
+        }
         val psiFile: PsiFile = PsiManager.getInstance(project).findFile(virtualFile)
             ?: return Result.failure(IllegalArgumentException("Could not get PSI for $filePath."))
         if (psiFile !is PsiJavaFile) {
@@ -353,12 +356,21 @@ internal object RefactorSupport {
             return "$displayName is a library element inside ${VfsUtilCore.getRootFile(virtualFile).name}; " +
                 "this tool only operates on project source."
         }
+        generatedSourceError(project, virtualFile, displayName)?.let { return it }
         if (isKotlinFile(file)) return KOTLIN_REFUSAL
         if (file !is PsiJavaFile) {
             return "$displayName is not in a Java source file (language: ${file.language.displayName})."
         }
         if (!element.isWritable) return "$displayName is not writable."
         return null
+    }
+
+    @RequiresReadLock
+    fun generatedSourceError(project: Project, virtualFile: VirtualFile, displayName: String): String? {
+        if (!FqcnResolver.isGeneratedSource(project, virtualFile)) return null
+        val rel: String = projectRelative(project, virtualFile)
+        return "$displayName is in a generated source file ($rel, such as an inactive Stonecutter version copy); " +
+            "edits there would be overwritten on the next build. Switch the active version before refactoring."
     }
 
     fun isKotlinFile(file: PsiFile): Boolean =

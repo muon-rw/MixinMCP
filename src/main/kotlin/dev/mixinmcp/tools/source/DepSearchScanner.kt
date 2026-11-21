@@ -1,6 +1,7 @@
 package dev.mixinmcp.tools.source
 
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.module.Module
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import dev.mixinmcp.cache.DecompilationCacheService
@@ -147,6 +148,7 @@ internal suspend fun scanDependencies(
     maxResults: Int,
     timeout: Long,
     captureContextContent: Boolean,
+    module: Module? = null,
 ): DepSearchExecution {
     val searchPlan: RegexLiteralPlanner.Plan = RegexLiteralPlanner.plan(regexPattern, caseSensitive)
     val ctx = ScanContext(
@@ -162,7 +164,7 @@ internal suspend fun scanDependencies(
     )
 
     val (tiers: SearchTiers, slotsByTier: List<List<RootSlot>>) = readAction {
-        val t: SearchTiers = searchTiers(project, collectSourceRootsWithMetadata(project))
+        val t: SearchTiers = searchTiers(project, collectSourceRootsWithMetadata(project, module))
         val cacheService: DecompilationCacheService = DecompilationCacheService.getInstance(project)
         val slots: List<List<RootSlot>> = t.tiersFor(rootsMode).map { tierRoots ->
             tierRoots.mapIndexed { rootIdx, info -> buildRootSlot(rootIdx, info, cacheService) }

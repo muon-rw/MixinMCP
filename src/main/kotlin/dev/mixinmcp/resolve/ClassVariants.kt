@@ -90,7 +90,7 @@ object ModuleScopes {
  */
 object ClassVariants {
 
-    const val MAX_ANALYZED_VARIANTS: Int = 8
+    const val MAX_ANALYZED_VARIANTS: Int = 16
 
     enum class VariantStatus { BUILT, NOT_BUILT, UNREADABLE }
 

@@ -2,7 +2,9 @@
 
 # MixinMCP Changelog
 
-## [Unreleased]
+## [1.7.1]
+### Added
+- Stonecutter support. This mostly already worked, but there were a few minor issues when using both plugins together.
 
 ## [1.7.0] - 2026-11-19
 

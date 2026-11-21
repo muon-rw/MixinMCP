@@ -494,15 +494,32 @@ private val MC_BUILD_PLUGIN_PATTERNS = listOf(
 )
 
 internal fun hasGradlePlugin(root: Path): Boolean {
-    if (gradlePluginAppliedIn(root)) return true
-    return immediateChildDirs(root).any { gradlePluginAppliedIn(it) }
+    return projectBuildDirs(root).any { gradlePluginAppliedIn(it) }
 }
 
 private fun gradlePluginAppliedIn(dir: Path): Boolean {
     if (Files.exists(dir.resolve(".gradle/mixinmcp/manifest.json"))) return true
-    return buildFileContainsPlugin(dir.resolve("build.gradle")) ||
-        buildFileContainsPlugin(dir.resolve("build.gradle.kts"))
+    return gradleBuildFilesIn(dir).any { buildFileContainsPlugin(it) }
 }
+
+private fun gradleBuildFilesIn(dir: Path): List<Path> {
+    return try {
+        Files.list(dir).use { stream ->
+            stream.filter { Files.isRegularFile(it) }
+                .filter { isGradleBuildFileName(it.fileName.toString()) }
+                .toList()
+        }
+    } catch (_: IOException) {
+        emptyList()
+    } catch (_: UncheckedIOException) {
+        emptyList()
+    }
+}
+
+private fun isGradleBuildFileName(name: String): Boolean =
+    name == "build.gradle" ||
+        name == "build.gradle.kts" ||
+        (name.startsWith("build.") && (name.endsWith(".gradle") || name.endsWith(".gradle.kts")))
 
 private fun buildFileContainsPlugin(file: Path): Boolean {
     if (!Files.exists(file)) return false
@@ -513,11 +530,16 @@ private fun buildFileContainsPlugin(file: Path): Boolean {
     }
 }
 
+private val SKIP_SCAN_CHILD_DIRS: Set<String> = setOf("build", "src", "out", "node_modules")
+
 private fun immediateChildDirs(root: Path): List<Path> {
     return try {
         Files.list(root).use { children ->
             children.filter { Files.isDirectory(it) }
-                .filter { !it.fileName.toString().startsWith(".") }
+                .filter {
+                    val name = it.fileName.toString()
+                    !name.startsWith(".") && name !in SKIP_SCAN_CHILD_DIRS
+                }
                 .toList()
         }
     } catch (_: IOException) {
@@ -527,24 +549,32 @@ private fun immediateChildDirs(root: Path): List<Path> {
     }
 }
 
+/** Root plus depth-1 and depth-2 subproject directories (covers Stonecutter `versions/<ver>/`). */
+private fun projectBuildDirs(root: Path): List<Path> = buildList {
+    add(root)
+    for (child in immediateChildDirs(root)) {
+        add(child)
+        for (grandchild in immediateChildDirs(child)) {
+            add(grandchild)
+        }
+    }
+}
+
 /**
- * Version declared next to the plugin id in a root or immediate-subproject build file.
- * Catches a just-bumped version before any sync has stamped a manifest; misses
- * version-catalog declarations, which the manifest stamp covers after the next
+ * Version declared next to the plugin id in a root or subproject build file (including Stonecutter
+ * `build.<loader>.gradle(.kts)` scripts). Catches a just-bumped version before any sync has stamped
+ * a manifest; misses version-catalog declarations, which the manifest stamp covers after the next
  * genDependencySources run.
  */
 internal fun declaredGradlePluginVersion(root: Path): String? {
-    declaredDecompileVersionIn(root)?.let { return it }
-    for (child in immediateChildDirs(root)) {
-        declaredDecompileVersionIn(child)?.let { return it }
+    for (dir in projectBuildDirs(root)) {
+        declaredDecompileVersionIn(dir)?.let { return it }
     }
     return null
 }
 
 private fun declaredDecompileVersionIn(dir: Path): String? {
-    for (name in listOf("build.gradle", "build.gradle.kts")) {
-        val file = dir.resolve(name)
-        if (!Files.exists(file)) continue
+    for (file in gradleBuildFilesIn(dir)) {
         val version: String? = try {
             parseDeclaredDecompileVersion(Files.readString(file))
         } catch (_: IOException) {
@@ -571,12 +601,11 @@ internal fun isMinecraftProject(root: Path): Boolean {
     ) return true
 
     // MixinMCP Gradle plugin already configured
-    if (Files.exists(root.resolve(".gradle/mixinmcp/manifest.json"))) return true
+    if (projectBuildDirs(root).any { Files.exists(it.resolve(".gradle/mixinmcp/manifest.json")) }) return true
 
-    // Scan build files for Minecraft-related plugin IDs; multiloader roots often keep
-    // loader plugins only in subproject build files, so also check immediate children.
-    return hasMcPluginInBuildFile(root.resolve("build.gradle")) ||
-        hasMcPluginInBuildFile(root.resolve("build.gradle.kts")) ||
+    // Scan build files for Minecraft-related plugin IDs; multiloader and Stonecutter projects often
+    // keep loader plugins in build.<loader>.gradle.kts or subproject build files.
+    return gradleBuildFilesIn(root).any { hasMcPluginInBuildFile(it) } ||
         hasMcPluginInChildBuildFiles(root)
 }
 
@@ -587,7 +616,10 @@ private fun hasMcPluginInChildBuildFiles(root: Path): Boolean {
     return try {
         Files.list(root).use { children ->
             children.filter { Files.isDirectory(it) }
-                .anyMatch { child -> CHILD_BUILD_FILE_NAMES.any { hasMcPluginInBuildFile(child.resolve(it)) } }
+                .anyMatch { child ->
+                    CHILD_BUILD_FILE_NAMES.any { hasMcPluginInBuildFile(child.resolve(it)) } ||
+                        gradleBuildFilesIn(child).any { hasMcPluginInBuildFile(it) }
+                }
         }
     } catch (_: IOException) {
         false

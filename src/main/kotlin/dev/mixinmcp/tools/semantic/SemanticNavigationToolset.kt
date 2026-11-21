@@ -26,6 +26,8 @@ import com.intellij.util.concurrency.annotations.RequiresReadLock
 import dev.mixinmcp.tools.projectRelativePath
 import dev.mixinmcp.resolve.FqcnResolver
 import dev.mixinmcp.resolve.MethodResolver
+import dev.mixinmcp.resolve.ModuleScopeResult
+import dev.mixinmcp.resolve.ModuleScopes
 import dev.mixinmcp.tools.ClassContentDeduper
 import dev.mixinmcp.tools.VARIANT_GROUPING_FOOTER
 import dev.mixinmcp.tools.requireProject
@@ -42,7 +44,7 @@ class SemanticNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Retrieves the type hierarchy of a class. Use this tool to understand inheritance before writing mixins. direction: supers (superclass chain + all interfaces, direct and transitively inherited), subs (inheritors), both (default). maxDepth limits superclass traversal (default 10, must be >= 1); also bounds how far up the superclass chain inherited interfaces are collected from. includeInterfaces: default true. Inherited interfaces are collected from the full superclass chain (within maxDepth) and from super-interface extension, deduplicated by qualified name, and each tagged with origin (from X = introduced by superclass X; via X = inherited by extending interface X). maxResults caps subclasses/implementors (default 50, must be >= 1) — raise for heavily-inherited classes like LivingEntity or Block. If the IDE is indexing, the call waits for indexing to finish rather than failing.")
+    @McpDescription("Retrieves the type hierarchy of a class. Use this tool to understand inheritance before writing mixins. direction: supers (superclass chain + all interfaces, direct and transitively inherited), subs (inheritors), both (default). maxDepth limits superclass traversal (default 10, must be >= 1); also bounds how far up the superclass chain inherited interfaces are collected from. includeInterfaces: default true. Inherited interfaces are collected from the full superclass chain (within maxDepth) and from super-interface extension, deduplicated by qualified name, and each tagged with origin (from X = introduced by superclass X; via X = inherited by extending interface X). maxResults caps subclasses/implementors (default 50, must be >= 1); raise for heavily-inherited classes like LivingEntity or Block. module: optional; pins class resolution and subclass search to one module's classpath (exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main). If the IDE is indexing, the call waits for indexing to finish rather than failing.")
     @Suppress("unused")
     suspend fun mixin_type_hierarchy(
         className: String,
@@ -50,6 +52,7 @@ class SemanticNavigationToolset : McpToolset {
         maxDepth: Int = 10,
         includeInterfaces: Boolean = true,
         maxResults: Int = 50,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
         if (direction != "supers" && direction != "subs" && direction != "both") {
@@ -64,14 +67,19 @@ class SemanticNavigationToolset : McpToolset {
             return McpToolCallResult.error("maxDepth must be >= 1 (got $maxDepth)")
         }
 
-        val result: String? = smartReadAction(project) {
-            val psiClass: PsiClass = FqcnResolver.resolveNested(project, className)
-                ?: return@smartReadAction null
+        return smartReadAction(project) {
+            val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+            val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
+            val psiClass: PsiClass = FqcnResolver.resolveNested(project, className, resolveScope)
+                ?: return@smartReadAction McpToolCallResult.error(
+                    FqcnResolver.notFoundInScopeMessage(project, className, pinned?.module?.name),
+                )
 
-            val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
+            val scope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.allScope(project)
 
-            buildString {
+            val text: String = buildString {
                 appendLine("=== Type hierarchy: ${psiClass.qualifiedName} ===")
+                if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                 appendLine()
 
                 if (direction == "supers" || direction == "both") {
@@ -134,11 +142,7 @@ class SemanticNavigationToolset : McpToolset {
                     appendLine()
                 }
             }
-        }
-
-        return when {
-            result != null -> McpToolCallResult.text(result)
-            else -> McpToolCallResult.error(smartReadAction(project) { FqcnResolver.notFoundMessage(project, className) })
+            McpToolCallResult.text(text)
         }
     }
 
@@ -221,23 +225,29 @@ class SemanticNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Finds all implementations of an interface or abstract class across project and dependencies. maxResults: 50 default.")
+    @McpDescription("Finds all implementations of an interface or abstract class across project and dependencies. maxResults: 50 default. module: optional; pins class resolution and implementor search to one module's classpath (exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main).")
     @Suppress("unused")
     suspend fun mixin_find_impls(
         className: String,
         maxResults: Int = 50,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
 
-        val result: String? = smartReadAction(project) {
-            val psiClass: PsiClass = FqcnResolver.resolveNested(project, className)
-                ?: return@smartReadAction null
+        return smartReadAction(project) {
+            val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+            val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
+            val psiClass: PsiClass = FqcnResolver.resolveNested(project, className, resolveScope)
+                ?: return@smartReadAction McpToolCallResult.error(
+                    FqcnResolver.notFoundInScopeMessage(project, className, pinned?.module?.name),
+                )
 
-            val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
+            val scope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.allScope(project)
             val query = ClassInheritorsSearch.search(psiClass, scope, true)
 
-            buildString {
+            val text: String = buildString {
                 appendLine("=== Implementors of ${psiClass.qualifiedName} ===")
+                if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                 appendLine()
                 val deduper = ClassContentDeduper()
                 val entries: MutableList<String> = mutableListOf()
@@ -284,11 +294,7 @@ class SemanticNavigationToolset : McpToolset {
                     appendLine("  $VARIANT_GROUPING_FOOTER")
                 }
             }
-        }
-
-        return when {
-            result != null -> McpToolCallResult.text(result)
-            else -> McpToolCallResult.error(smartReadAction(project) { FqcnResolver.notFoundMessage(project, className) })
+            McpToolCallResult.text(text)
         }
     }
 
@@ -299,7 +305,9 @@ class SemanticNavigationToolset : McpToolset {
             "cross-mod conflict analysis: discover which other mods inject into the same target. Returns mixin FQCN, " +
             "injection points (@Inject, @Redirect, @Overwrite, MixinExtras injectors, etc.), and source location. " +
             "methodName: optionally narrow to mixins targeting that method. maxResults: 50 default. Without jarPath " +
-            "it searches the IDE index (the project and its classpath) and waits for indexing to finish. jarPath: " +
+            "it searches the IDE index (the project and its classpath) and waits for indexing to finish. module: " +
+            "optional; pins target resolution and mixin search to one module's classpath (exact or dot-boundary suffix " +
+            "name, e.g. common.main or 26.3-fabric.main); omit when jarPath is set. jarPath: " +
             "instead read mixins from bytecode in a jar or a directory of jars, such as a pack's mods folder, " +
             "including jar-in-jar, with no classpath or index needed. Pass className and methodName in your project's " +
             "names; for game versions before 26.x they are also matched as their Mojang, intermediary, and Yarn names, " +
@@ -315,6 +323,7 @@ class SemanticNavigationToolset : McpToolset {
         jarPath: String? = null,
         mcVersion: String? = null,
         timeout: Long = 60_000,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
         if (maxResults < 1) {
@@ -322,6 +331,11 @@ class SemanticNavigationToolset : McpToolset {
         }
         val diskPath: String? = jarPath?.trim()?.takeIf { it.isNotEmpty() }
         if (diskPath != null) {
+            if (!module.isNullOrBlank()) {
+                return McpToolCallResult.error(
+                    "jarPath scans jars on disk directly and bypasses classpath resolution; drop module=.",
+                )
+            }
             if (timeout < 1000 || timeout > 600_000) {
                 return McpToolCallResult.error("timeout must be between 1000 and 600000 ms (got $timeout)")
             }
@@ -329,13 +343,20 @@ class SemanticNavigationToolset : McpToolset {
         }
 
         return smartReadAction(project) {
-            val targetClass: PsiClass = FqcnResolver.resolveNested(project, className)
+            val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+            val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
+            val targetClass: PsiClass = FqcnResolver.resolveNested(project, className, resolveScope)
                 ?: return@smartReadAction McpToolCallResult.error(
-                    FqcnResolver.notFoundMessage(project, className, "Class not found: $className (no mixin scan performed)"),
+                    if (pinned != null) {
+                        FqcnResolver.notFoundInScopeMessage(project, className, pinned.module.name)
+                    } else {
+                        FqcnResolver.notFoundMessage(project, className, "Class not found: $className (no mixin scan performed)")
+                    },
                 )
             val normalizedTarget: String = targetClass.qualifiedName ?: className.replace('/', '.')
             val mixinAnnotationClass: PsiClass? =
-                FqcnResolver.resolveNested(project, "org.spongepowered.asm.mixin.Mixin")
+                FqcnResolver.resolveNested(project, "org.spongepowered.asm.mixin.Mixin", resolveScope)
+                    ?: FqcnResolver.resolveNested(project, "org.spongepowered.asm.mixin.Mixin")
 
             val mixins: MutableList<Pair<PsiClass, List<String>>> = mutableListOf()
             val deduper = ClassContentDeduper()
@@ -345,7 +366,7 @@ class SemanticNavigationToolset : McpToolset {
             var sawMore = false
 
             if (mixinAnnotationClass != null) {
-                val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
+                val scope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.allScope(project)
                 val ownRoots: List<String> = projectContentRootPaths(project)
                 val query = AnnotatedElementsSearch.searchPsiClasses(mixinAnnotationClass, scope)
                 query.forEach(Processor<PsiClass> { psiClass ->
@@ -385,9 +406,11 @@ class SemanticNavigationToolset : McpToolset {
             }
 
             val text: String = if (mixins.isEmpty()) {
-                val fallback: List<Pair<String, String>> = findTargetingMixinsByRegex(project, normalizedTarget, methodName, maxResults)
+                val fallback: List<Pair<String, String>> =
+                    findTargetingMixinsByRegex(project, normalizedTarget, methodName, maxResults, pinned?.module)
                 buildString {
                     appendLine("=== Mixins targeting $normalizedTarget${if (methodName != null) "#$methodName" else ""} ===")
+                    if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                     appendLine()
                     if (fallback.isEmpty()) {
                         if (methodName != null && methodFilteredOut > 0) {
@@ -420,6 +443,7 @@ class SemanticNavigationToolset : McpToolset {
             } else {
                 buildString {
                     appendLine("=== Mixins targeting $normalizedTarget${if (methodName != null) "#$methodName" else ""} ===")
+                    if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                     appendLine()
                     var annotated = false
                     for ((i, pair) in mixins.withIndex()) {
@@ -454,21 +478,26 @@ class SemanticNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Walks the full super-method chain for a method through all superclasses and super-interfaces to the original declaration(s). Use this to confirm where a method is originally declared before targeting it in a mixin — root declarations (those with no further super) are usually the best mixin targets for base behavior. Output indents by depth (2 spaces per level), tags each entry as [root declaration] and/or [interface] where applicable, and emits a Source: path:line line for each method when source is available. If the queried class inherits the method from an ancestor (rather than declaring it itself), the response calls this out explicitly so you can mixin into the actual declaring class — when this happens with no further supers, the chain is empty because the resolved declaration is already the root. When multiple roots exist (e.g. a class root and an interface default), they are summarized at the end. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z) — same as in @Inject(method = \"...\"). For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\".")
+    @McpDescription("Walks the full super-method chain for a method through all superclasses and super-interfaces to the original declaration(s). Use this to confirm where a method is originally declared before targeting it in a mixin; root declarations (those with no further super) are usually the best mixin targets for base behavior. Output indents by depth (2 spaces per level), tags each entry as [root declaration] and/or [interface] where applicable, and emits a Source: path:line line for each method when source is available. If the queried class inherits the method from an ancestor (rather than declaring it itself), the response calls this out explicitly so you can mixin into the actual declaring class; when this happens with no further supers, the chain is empty because the resolved declaration is already the root. When multiple roots exist (e.g. a class root and an interface default), they are summarized at the end. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z), same as in @Inject(method = \"...\"). For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\". module: optional; pins class and method resolution to one module's classpath (exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main).")
     @Suppress("unused")
     suspend fun mixin_super_methods(
         className: String,
         methodName: String,
         parameterTypes: List<String>? = null,
         methodDescriptor: String? = null,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
 
         return smartReadAction(project) {
+            val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+            val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
             val resolution = MethodResolver.resolveDetailed(
                 project, className, methodName,
                 parameterTypes = parameterTypes,
                 methodDescriptor = methodDescriptor,
+                scope = resolveScope,
+                pinnedModule = pinned?.module?.name,
             )
             if (resolution is MethodResolver.Resolution.Error) {
                 return@smartReadAction McpToolCallResult.error(resolution.message)
@@ -477,7 +506,7 @@ class SemanticNavigationToolset : McpToolset {
 
             val containingClass: PsiClass? = psiMethod.containingClass
             val containingFqn: String = containingClass?.qualifiedName ?: "?"
-            val queriedFqn: String? = FqcnResolver.resolveNested(project, className)?.qualifiedName
+            val queriedFqn: String? = FqcnResolver.resolveNested(project, className, resolveScope)?.qualifiedName
             val inheritedFromAncestor: Boolean =
                 queriedFqn != null && containingClass?.qualifiedName != null && queriedFqn != containingClass.qualifiedName
 
@@ -486,18 +515,19 @@ class SemanticNavigationToolset : McpToolset {
 
             val result: String = buildString {
                 appendLine("=== Super methods for ${psiMethod.name} ===")
+                if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                 appendLine()
                 appendLine("Declared in: $containingFqn")
                 appendLine("Signature: ${psiMethod.name}(${psiMethod.parameterList.parameters.joinToString { "${it.type.presentableText} ${it.name}" }})")
                 sourceLocation(project, psiMethod)?.let { appendLine("Source: $it") }
                 if (inheritedFromAncestor) {
                     appendLine()
-                    appendLine("Note: $queriedFqn does not declare this method directly — it is inherited from $containingFqn. Mixin into $containingFqn (or a subclass that overrides it) to affect this behavior.")
+                    appendLine("Note: $queriedFqn does not declare this method directly; it is inherited from $containingFqn. Mixin into $containingFqn (or a subclass that overrides it) to affect this behavior.")
                 }
                 appendLine()
                 if (chain.isEmpty()) {
                     val interfaceNote: String = if (containingClass?.isInterface == true) " (interface)" else ""
-                    appendLine("$containingFqn$interfaceNote is the root declaration — no super methods to walk.")
+                    appendLine("$containingFqn$interfaceNote is the root declaration; no super methods to walk.")
                 } else {
                     appendLine("--- Super method chain (most specific → most general) ---")
                     for (entry: SuperChainEntry in chain) {
@@ -586,7 +616,7 @@ class SemanticNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Finds all overriders of a method across project and dependencies (mods, loader, libraries). Use this tool to see how a method is extended before writing a mixin — complements mixin_super_methods (which walks upward to the original declaration). Returns each overriding class with source location (line numbers when source is available). Abstract overrides (e.g. interface re-declarations) are tagged [abstract]. Interface methods return every implementation. Non-overridable methods (static, private, final, constructors, or methods in final classes) return an explanation instead of an empty list. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/...;)V) — same as in mixin @Inject annotations. For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\". maxResults: 50 default (must be >= 1) — raise for heavily-inherited methods like Entity#tick or Object#toString.")
+    @McpDescription("Finds all overriders of a method across project and dependencies (mods, loader, libraries). Use this tool to see how a method is extended before writing a mixin; complements mixin_super_methods (which walks upward to the original declaration). Returns each overriding class with source location (line numbers when source is available). Abstract overrides (e.g. interface re-declarations) are tagged [abstract]. Interface methods return every implementation. Non-overridable methods (static, private, final, constructors, or methods in final classes) return an explanation instead of an empty list. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/...;)V), same as in mixin @Inject annotations. For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\". maxResults: 50 default (must be >= 1); raise for heavily-inherited methods like Entity#tick or Object#toString. module: optional; pins target resolution and override search to one module's classpath (exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main).")
     @Suppress("unused")
     suspend fun mixin_find_overrides(
         className: String,
@@ -594,6 +624,7 @@ class SemanticNavigationToolset : McpToolset {
         parameterTypes: List<String>? = null,
         methodDescriptor: String? = null,
         maxResults: Int = 50,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
         if (maxResults < 1) {
@@ -601,10 +632,14 @@ class SemanticNavigationToolset : McpToolset {
         }
 
         return smartReadAction(project) {
+            val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+            val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
             val resolution = MethodResolver.resolveDetailed(
                 project, className, methodName,
                 parameterTypes = parameterTypes,
                 methodDescriptor = methodDescriptor,
+                scope = resolveScope,
+                pinnedModule = pinned?.module?.name,
             )
             if (resolution is MethodResolver.Resolution.Error) {
                 return@smartReadAction McpToolCallResult.error(resolution.message)
@@ -618,6 +653,7 @@ class SemanticNavigationToolset : McpToolset {
 
             val result: String = buildString {
                 appendLine("=== Overrides of $declFqcn#${psiMethod.name} ===")
+                if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                 appendLine()
                 appendLine("Declared in: $declFqcn")
                 appendLine("Signature: ${psiMethod.name}($paramList)")
@@ -638,7 +674,7 @@ class SemanticNavigationToolset : McpToolset {
                 }
 
                 appendLine("--- Overrides (max $maxResults) ---")
-                val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
+                val scope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.allScope(project)
                 val query = OverridingMethodsSearch.search(psiMethod, scope, true)
                 val deduper = ClassContentDeduper()
                 val overrides: MutableList<Pair<String, PsiMethod>> = mutableListOf()
@@ -698,7 +734,7 @@ class SemanticNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Find all references to a class or member across project and dependencies. Without memberName: references to the class. With memberName: references to that method or field. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/...;)V) — same as in mixin @Inject annotations. For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\". maxResults: 100 default. If the IDE is indexing, the call waits for indexing to finish rather than failing.")
+    @McpDescription("Find all references to a class or member across project and dependencies. Without memberName: references to the class. With memberName: references to that method or field. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/...;)V), same as in mixin @Inject annotations. For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\". maxResults: 100 default. module: optional; pins target resolution and reference search to one module's classpath (exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main). If the IDE is indexing, the call waits for indexing to finish rather than failing.")
     @Suppress("unused")
     suspend fun mixin_find_references(
         className: String,
@@ -706,6 +742,7 @@ class SemanticNavigationToolset : McpToolset {
         parameterTypes: List<String>? = null,
         methodDescriptor: String? = null,
         maxResults: Int = 100,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
         if (maxResults < 1) {
@@ -714,16 +751,19 @@ class SemanticNavigationToolset : McpToolset {
 
         if (memberName != null) {
             return smartReadAction(project) {
-                val psiClass: PsiClass? = FqcnResolver.resolveNested(project, className)
+                val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+                val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
+                val searchScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.allScope(project)
+                val psiClass: PsiClass? = FqcnResolver.resolveNested(project, className, resolveScope)
                 val fieldResult: PsiField? = psiClass?.findFieldByName(memberName, true)
 
                 if (fieldResult != null && parameterTypes == null && methodDescriptor == null) {
-                    val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
-                    val (refs: List<PsiReference>, sawMore: Boolean) = collectReferences(fieldResult, scope, maxResults)
+                    val (refs: List<PsiReference>, sawMore: Boolean) = collectReferences(fieldResult, searchScope, maxResults)
                     val sameNameMethods: Int = psiClass.findMethodsByName(memberName, true).size
 
                     val result: String = buildString {
                         appendLine("=== References to $className.$memberName (field) ===")
+                        if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                         appendLine()
                         appendLine("Field type: ${fieldResult.type.presentableText}")
                         if (sameNameMethods > 0) {
@@ -743,14 +783,16 @@ class SemanticNavigationToolset : McpToolset {
                     project, className, memberName,
                     parameterTypes = parameterTypes,
                     methodDescriptor = methodDescriptor,
+                    scope = resolveScope,
+                    pinnedModule = pinned?.module?.name,
                 )
                 if (resolution is MethodResolver.Resolution.Error) {
                     if (fieldResult != null) {
-                        val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
-                        val (refs: List<PsiReference>, sawMore: Boolean) = collectReferences(fieldResult, scope, maxResults)
+                        val (refs: List<PsiReference>, sawMore: Boolean) = collectReferences(fieldResult, searchScope, maxResults)
 
                         val result: String = buildString {
                             appendLine("=== References to $className.$memberName (field) ===")
+                            if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                             appendLine()
                             appendLine("Field type: ${fieldResult.type.presentableText}")
                             appendLine("(Note: no method named '$memberName' was found; showing field references.)")
@@ -763,11 +805,11 @@ class SemanticNavigationToolset : McpToolset {
                 }
                 val psiMethod: PsiMethod = (resolution as MethodResolver.Resolution.Found).method
 
-                val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
-                val (refs: List<PsiReference>, sawMore: Boolean) = collectReferences(psiMethod, scope, maxResults)
+                val (refs: List<PsiReference>, sawMore: Boolean) = collectReferences(psiMethod, searchScope, maxResults)
 
                 val result: String = buildString {
                     appendLine("=== References to $className#$memberName ===")
+                    if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                     appendLine()
                     appendReferenceList(project, refs, sawMore, maxResults)
                 }
@@ -776,23 +818,24 @@ class SemanticNavigationToolset : McpToolset {
         }
 
         // Class-level reference search
-        val result: String? = smartReadAction(project) {
-            val psiClass: PsiClass = FqcnResolver.resolveNested(project, className)
-                ?: return@smartReadAction null
+        return smartReadAction(project) {
+            val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+            val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
+            val psiClass: PsiClass = FqcnResolver.resolveNested(project, className, resolveScope)
+                ?: return@smartReadAction McpToolCallResult.error(
+                    FqcnResolver.notFoundInScopeMessage(project, className, pinned?.module?.name),
+                )
 
-            val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
+            val scope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.allScope(project)
             val (refs: List<PsiReference>, sawMore: Boolean) = collectReferences(psiClass, scope, maxResults)
 
-            buildString {
+            val text: String = buildString {
                 appendLine("=== References to $className ===")
+                if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                 appendLine()
                 appendReferenceList(project, refs, sawMore, maxResults)
             }
-        }
-
-        return when {
-            result != null -> McpToolCallResult.text(result)
-            else -> McpToolCallResult.error(smartReadAction(project) { FqcnResolver.notFoundMessage(project, className) })
+            McpToolCallResult.text(text)
         }
     }
 
@@ -843,7 +886,7 @@ class SemanticNavigationToolset : McpToolset {
 
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpTool
-    @McpDescription("Finds callers or callees of a method, recursively up to maxDepth levels. Use this tool to trace execution flow when writing mixins. direction: callers (default) — expands each caller into its own callers; callees — walks the method body for outgoing calls, recursing into each callee's body. Callees cover direct method calls, constructor invocations (new Foo(...)), and method references (Foo::bar, Foo::new); synthetic lambda targets are resolved through INVOKEDYNAMIC bootstrap handles so the real lambda\$X\$N target is reported (tagged [lambda]), with constructors tagged [ctor]. Output is owner#name(descriptor) in JVM format (ready to paste into @At(target=\"...\")), indented per depth with [L1], [L2] tags; cycles and already-expanded nodes are marked inline with [cycle]. When one method invokes the target more than once, its caller or callee line gets [xN: ordinal 0 line L, ...] with each call's Mixin INVOKE ordinal, read from bytecode, or marked source order when the class is not built. Callees falls back to bytecode INVOKE analysis when a method body is not available (binary merged JAR classes). maxDepth: default 3 (1 = direct callers/callees only, matching legacy behavior); must be between 1 and 10. maxResults: default 50, shared global budget across all depths and branches; raise for wide hierarchies. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/...;)V) — same as in mixin @Inject annotations. For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\".")
+    @McpDescription("Finds callers or callees of a method, recursively up to maxDepth levels. Use this tool to trace execution flow when writing mixins. direction: callers (default) expands each caller into its own callers; callees walks the method body for outgoing calls, recursing into each callee's body. Callees cover direct method calls, constructor invocations (new Foo(...)), and method references (Foo::bar, Foo::new); synthetic lambda targets are resolved through INVOKEDYNAMIC bootstrap handles so the real lambda\$X\$N target is reported (tagged [lambda]), with constructors tagged [ctor]. Output is owner#name(descriptor) in JVM format (ready to paste into @At(target=\"...\")), indented per depth with [L1], [L2] tags; cycles and already-expanded nodes are marked inline with [cycle]. When one method invokes the target more than once, its caller or callee line gets [xN: ordinal 0 line L, ...] with each call's Mixin INVOKE ordinal, read from bytecode, or marked source order when the class is not built. Callees falls back to bytecode INVOKE analysis when a method body is not available (binary merged JAR classes). maxDepth: default 3 (1 = direct callers/callees only, matching legacy behavior); must be between 1 and 10. maxResults: default 50, shared global budget across all depths and branches; raise for wide hierarchies. For overloaded methods, pass parameterTypes or methodDescriptor to disambiguate. methodDescriptor accepts JVM format (e.g. (Lnet/minecraft/...;)V), same as in mixin @Inject annotations. For parameterless methods: parameterTypes: [] or methodDescriptor: \"()V\". module: optional; pins method resolution and caller/callee traversal to one module's classpath (exact or dot-boundary suffix name, e.g. common.main or 26.3-fabric.main).")
     @Suppress("unused")
     suspend fun mixin_call_hierarchy(
         className: String,
@@ -853,6 +896,7 @@ class SemanticNavigationToolset : McpToolset {
         direction: String = "callers",
         maxDepth: Int = 3,
         maxResults: Int = 50,
+        module: String? = null,
     ): McpToolCallResult {
         val project = coroutineContext.requireProject { return it }
 
@@ -871,23 +915,28 @@ class SemanticNavigationToolset : McpToolset {
         }
 
         return smartReadAction(project) {
+            val pinned: ModuleScopeResult.Found? = resolveModulePin(project, module) { return@smartReadAction it }
+            val resolveScope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.everythingScope(project)
             val resolution = MethodResolver.resolveDetailed(
                 project, className, methodName,
                 parameterTypes = parameterTypes,
                 methodDescriptor = methodDescriptor,
+                scope = resolveScope,
+                pinnedModule = pinned?.module?.name,
             )
             if (resolution is MethodResolver.Resolution.Error) {
                 return@smartReadAction McpToolCallResult.error(resolution.message)
             }
             val psiMethod: PsiMethod = (resolution as MethodResolver.Resolution.Found).method
 
-            val scope: GlobalSearchScope = GlobalSearchScope.allScope(project)
+            val scope: GlobalSearchScope = pinned?.scope ?: GlobalSearchScope.allScope(project)
             val visited: MutableSet<String> = mutableSetOf(CallHierarchyExpander.cycleKeyOf(psiMethod))
             val budget = CallHierarchyExpander.Budget(maxResults)
 
             val result: String = buildString {
                 val targetSig: String = CallHierarchyExpander.presentableSignature(psiMethod)
                 appendLine("=== Call hierarchy ($direction): $targetSig ===")
+                if (pinned != null) appendLine("Pinned module: ${pinned.module.name}")
                 appendLine()
                 val header: String = if (direction == "callers") "Callers" else "Callees"
                 appendLine("--- $header (max depth $maxDepth, max results $maxResults) ---")
@@ -895,7 +944,7 @@ class SemanticNavigationToolset : McpToolset {
                 when (direction) {
                     "callers" -> {
                         CallHierarchyExpander.expandCallers(
-                            project, psiMethod, 0, maxDepth, scope, visited, budget, this,
+                            project, psiMethod, 0, maxDepth, scope, visited, budget, this, resolveScope,
                         )
                         if (budget.used == 0) {
                             appendLine(
@@ -907,7 +956,7 @@ class SemanticNavigationToolset : McpToolset {
                     "callees" -> {
                         val target = CallHierarchyExpander.targetFor(psiMethod, methodDescriptor)
                         CallHierarchyExpander.expandCallees(
-                            project, target, 0, maxDepth, visited, budget, this,
+                            project, target, 0, maxDepth, visited, budget, this, resolveScope,
                         )
                     }
                 }
@@ -915,11 +964,24 @@ class SemanticNavigationToolset : McpToolset {
                 if (budget.truncated) {
                     appendLine()
                     appendLine(
-                        "  ... (truncated at $maxResults results — raise maxResults or narrow the query)",
+                        "  ... (truncated at $maxResults results; raise maxResults or narrow the query)",
                     )
                 }
             }
             McpToolCallResult.text(result)
+        }
+    }
+
+    @RequiresReadLock
+    private inline fun resolveModulePin(
+        project: Project,
+        module: String?,
+        onError: (McpToolCallResult) -> Nothing,
+    ): ModuleScopeResult.Found? {
+        if (module.isNullOrBlank()) return null
+        return when (val r = ModuleScopes.resolve(project, module)) {
+            is ModuleScopeResult.Found -> r
+            is ModuleScopeResult.Error -> onError(McpToolCallResult.error(r.message))
         }
     }
 

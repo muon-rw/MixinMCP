@@ -148,6 +148,7 @@ internal object CallHierarchyExpander {
         visited: MutableSet<String>,
         budget: Budget,
         out: StringBuilder,
+        resolveScope: GlobalSearchScope = GlobalSearchScope.everythingScope(project),
     ) {
         ProgressManager.checkCanceled()
         if (depth >= maxDepth) return
@@ -187,7 +188,8 @@ internal object CallHierarchyExpander {
 
             val key: String = cycleKeyOf(enclosing)
             val isCycle: Boolean = !visited.add(key)
-            val tags: List<OrdinalTag> = repeatedInvokeTags(project, ordinalsOf(project, enclosing), target, true)
+            val tags: List<OrdinalTag> =
+                repeatedInvokeTags(project, ordinalsOf(project, enclosing, resolveScope), target, true, resolveScope)
             val shownLines: Set<Int> = tags.flatMap { tag -> tag.sites.mapNotNull { it.line } }.toSet() + line
             val otherRefLines: List<Int> = group.refs.drop(1)
                 .map { lineOf(project, it) }
@@ -208,7 +210,7 @@ internal object CallHierarchyExpander {
             out.appendLine()
 
             if (!isCycle) {
-                expandCallers(project, enclosing, childLevel, maxDepth, scope, visited, budget, out)
+                expandCallers(project, enclosing, childLevel, maxDepth, scope, visited, budget, out, resolveScope)
             }
         }
         if (more) budget.truncated = true
@@ -298,6 +300,7 @@ internal object CallHierarchyExpander {
         visited: MutableSet<String>,
         budget: Budget,
         out: StringBuilder,
+        resolveScope: GlobalSearchScope = GlobalSearchScope.everythingScope(project),
     ) {
         ProgressManager.checkCanceled()
         if (depth >= maxDepth) return
@@ -311,7 +314,7 @@ internal object CallHierarchyExpander {
         val childLevel: Int = depth + 1
         val indent: String = "  ".repeat(depth)
 
-        val listing: CalleeListing? = loadCallees(project, target)
+        val listing: CalleeListing? = loadCallees(project, target, resolveScope)
         if (listing == null) {
             // Emitted at every depth so deeper leaves read as terminal rather
             // than depth-capped.
@@ -342,7 +345,7 @@ internal object CallHierarchyExpander {
             return
         }
         val ordinals: MethodOrdinals? =
-            ordinalsOf(project, target.owner, target.name, target.descriptor, target.psiMethod)
+            ordinalsOf(project, target.owner, target.name, target.descriptor, target.psiMethod, resolveScope)
 
         // Dedupe by (owner, name, descriptor), preserving first-seen order.
         val seenInBody: HashSet<String> = HashSet()
@@ -364,13 +367,13 @@ internal object CallHierarchyExpander {
                 .append(c.owner).append('#').append(c.name).append(c.descriptor)
                 .append(tag)
             val invoked = BytecodeAnalyzer.InvokeTarget(c.owner, c.name, c.descriptor)
-            appendTags(out, repeatedInvokeTags(project, ordinals, invoked, listing.fromSource))
+            appendTags(out, repeatedInvokeTags(project, ordinals, invoked, listing.fromSource, resolveScope))
             if (globalCycle) out.append("  [cycle]")
             out.appendLine()
 
             if (!globalCycle && depth + 1 < maxDepth) {
-                val childTarget: CalleeTarget = resolveChildTarget(project, c)
-                expandCallees(project, childTarget, childLevel, maxDepth, visited, budget, out)
+                val childTarget: CalleeTarget = resolveChildTarget(project, c, resolveScope)
+                expandCallees(project, childTarget, childLevel, maxDepth, visited, budget, out, resolveScope)
             }
         }
     }
@@ -379,19 +382,19 @@ internal object CallHierarchyExpander {
      * Returns the callees of [target]:
      *  - non-null list (possibly empty) when a body was located (Java PSI,
      *    UAST, or bytecode). Empty = "method exists but has no outgoing calls".
-     *  - null when no body is reachable via any path — treat as abstract /
+     *  - null when no body is reachable via any path; treat as abstract /
      *    native for output purposes.
      *
      * Order of attempts:
-     *  1. Java PSI body (`PsiMethod.body`) — covers Java source directly.
-     *  2. UAST body (`UMethod.uastBody`) — covers Kotlin / other JVM
+     *  1. Java PSI body (`PsiMethod.body`): covers Java source directly.
+     *  2. UAST body (`UMethod.uastBody`): covers Kotlin / other JVM
      *     languages whose PSI body is not a `PsiCodeBlock`.
-     *  3. Bytecode (`BytecodeAnalyzer.extractCallees`) — covers compiled
+     *  3. Bytecode (`BytecodeAnalyzer.extractCallees`): covers compiled
      *     dependencies and surfaces the real synthetic lambda target behind
      *     `INVOKEDYNAMIC` via the `LambdaMetafactory` impl handle (something
      *     neither source walker can see).
      */
-    private fun loadCallees(project: Project, target: CalleeTarget): CalleeListing? {
+    private fun loadCallees(project: Project, target: CalleeTarget, resolveScope: GlobalSearchScope): CalleeListing? {
         val psi: PsiMethod? = target.psiMethod
         if (psi?.body != null) return CalleeListing(collectSourceCallees(psi.body!!), fromSource = true)
 
@@ -400,7 +403,7 @@ internal object CallHierarchyExpander {
             if (uBody != null) return CalleeListing(collectUastCallees(uBody), fromSource = true)
         }
 
-        val bytes: ByteArray = ClassFileLocator.locate(project, target.owner) ?: return null
+        val bytes: ByteArray = ClassFileLocator.locate(project, target.owner, resolveScope) ?: return null
         return BytecodeAnalyzer.extractCallees(bytes, target.name, target.descriptor)
             ?.let { CalleeListing(it, fromSource = false) }
     }
@@ -422,9 +425,13 @@ internal object CallHierarchyExpander {
 
     private const val MAX_LISTED_SITES: Int = 10
 
-    private fun ordinalsOf(project: Project, method: PsiMethod): MethodOrdinals? {
+    private fun ordinalsOf(
+        project: Project,
+        method: PsiMethod,
+        resolveScope: GlobalSearchScope,
+    ): MethodOrdinals? {
         val target: BytecodeAnalyzer.InvokeTarget = invokeTargetOf(method)
-        return ordinalsOf(project, target.owner, target.name, target.descriptor, method)
+        return ordinalsOf(project, target.owner, target.name, target.descriptor, method, resolveScope)
     }
 
     /**
@@ -437,10 +444,11 @@ internal object CallHierarchyExpander {
         name: String,
         descriptor: String,
         psiMethod: PsiMethod?,
+        resolveScope: GlobalSearchScope,
     ): MethodOrdinals? {
         val found: ClassFileLocator.LocateResult.Found? =
             psiMethod?.containingClass?.let { ClassFileLocator.locateForClass(it) } as? ClassFileLocator.LocateResult.Found
-                ?: ClassFileLocator.locateDetailed(project, owner) as? ClassFileLocator.LocateResult.Found
+                ?: ClassFileLocator.locateDetailed(project, owner, resolveScope) as? ClassFileLocator.LocateResult.Found
         if (found != null) {
             val invocations: List<BytecodeAnalyzer.Invocation>? =
                 BytecodeAnalyzer.extractInvocations(found.bytes, name, descriptor)
@@ -487,6 +495,7 @@ internal object CallHierarchyExpander {
         ordinals: MethodOrdinals?,
         invoked: BytecodeAnalyzer.InvokeTarget,
         declaredOwner: Boolean,
+        resolveScope: GlobalSearchScope,
     ): List<OrdinalTag> {
         if (ordinals == null) return emptyList()
         val matchOtherOwners: Boolean = declaredOwner && ordinals.fromBytecode
@@ -497,7 +506,7 @@ internal object CallHierarchyExpander {
                         matchOtherOwners &&
                         candidate.name == invoked.name &&
                         candidate.descriptor == invoked.descriptor &&
-                        declaringTargetOf(project, candidate) == invoked
+                        declaringTargetOf(project, candidate, resolveScope) == invoked
                     )
             }
             .map { (candidate, sites) ->
@@ -509,8 +518,9 @@ internal object CallHierarchyExpander {
     private fun declaringTargetOf(
         project: Project,
         invoked: BytecodeAnalyzer.InvokeTarget,
+        resolveScope: GlobalSearchScope,
     ): BytecodeAnalyzer.InvokeTarget? {
-        val owner: PsiClass = FqcnResolver.resolveNested(project, invoked.owner) ?: return null
+        val owner: PsiClass = FqcnResolver.resolveNested(project, invoked.owner, resolveScope) ?: return null
         return owner.findMethodsByName(invoked.name, true)
             .firstOrNull { PsiDescriptors.methodDescriptor(it) == invoked.descriptor }
             ?.let { invokeTargetOf(it) }
@@ -645,16 +655,18 @@ internal object CallHierarchyExpander {
     private fun resolveChildTarget(
         project: Project,
         c: BytecodeAnalyzer.CalleeRef,
+        resolveScope: GlobalSearchScope,
     ): CalleeTarget {
-        val psiMethod: PsiMethod? = resolveCalleeToPsi(project, c)
+        val psiMethod: PsiMethod? = resolveCalleeToPsi(project, c, resolveScope)
         return CalleeTarget(c.owner, c.name, c.descriptor, psiMethod)
     }
 
     private fun resolveCalleeToPsi(
         project: Project,
         c: BytecodeAnalyzer.CalleeRef,
+        resolveScope: GlobalSearchScope,
     ): PsiMethod? {
-        val psiClass: PsiClass = FqcnResolver.resolveNested(project, c.owner) ?: return null
+        val psiClass: PsiClass = FqcnResolver.resolveNested(project, c.owner, resolveScope) ?: return null
         return when (c.kind) {
             BytecodeAnalyzer.CalleeKind.CONSTRUCTOR -> matchByDescriptor(psiClass.constructors.toList(), c.descriptor)
             BytecodeAnalyzer.CalleeKind.LAMBDA -> null // synthetic; walk via bytecode if classpath has it
