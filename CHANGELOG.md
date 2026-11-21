@@ -2,8 +2,12 @@
 
 # MixinMCP Changelog
 
+## [Unreleased]
+
 ## [1.7.1]
+
 ### Added
+
 - Stonecutter support. This mostly already worked, but there were a few minor issues when using both plugins together.
 
 ## [1.7.0] - 2026-11-19
@@ -477,7 +481,8 @@ Minimum IntelliJ version is now 2026.1
 
 - Initial Alpha
 
-[Unreleased]: https://github.com/muon-rw/MixinMCP/compare/1.7.0...HEAD
+[Unreleased]: https://github.com/muon-rw/MixinMCP/compare/1.7.1...HEAD
+[1.7.1]: https://github.com/muon-rw/MixinMCP/compare/1.7.0...1.7.1
 [1.7.0]: https://github.com/muon-rw/MixinMCP/compare/1.6.0...1.7.0
 [1.6.0]: https://github.com/muon-rw/MixinMCP/compare/1.5.3...1.6.0
 [1.5.3]: https://github.com/muon-rw/MixinMCP/compare/1.5.2...1.5.3
