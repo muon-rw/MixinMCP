@@ -40,7 +40,7 @@ private const val MIN_START_BUDGET_MS: Long = 5_000
 private const val MAX_SYNC_TIMEOUT_MS: Long = 600_000
 
 internal fun normalizeDiskPath(path: String): String =
-    FileUtil.toSystemIndependentName(FileUtil.toCanonicalPath(path.trim())).trimEnd('/')
+    FileUtil.toCanonicalPath(FileUtil.toSystemIndependentName(path.trim()), '/').trimEnd('/')
 
 internal fun linkedGradleRoots(project: Project): List<String> = runCatching {
     ExternalSystemApiUtil.getSettings(project, GRADLE_SYSTEM_ID)
